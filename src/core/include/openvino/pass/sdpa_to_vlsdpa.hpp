@@ -19,6 +19,8 @@ namespace pass {
  * rt_info of "model_type_hint".
  * 2. The pass will change model inputs w.r.t input names, shape, and data type. Therefore,
  * it should be applied at the beginning of transformation pipeline.
+ * 3. An SDPA with batch-1 rank-4 q/k/v (Unsqueeze(0) inputs, Squeeze(0) output) and an explicit scale
+ * equal to 1/sqrt(head_dim) is also converted; other explicit scales are left unchanged.
  * \ingroup ov_pass_cpp_api
  */
 class OPENVINO_API SDPAToVLSDPA : public ModelPass {

@@ -5,6 +5,7 @@
 #include "openvino/pass/sdpa_to_vlsdpa.hpp"
 
 #include <array>
+#include <cmath>
 #include <string_view>
 #include <utility>
 
@@ -13,7 +14,9 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/node_util.hpp"
 #include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/pass/manager.hpp"
@@ -22,6 +25,62 @@
 
 using namespace ov::op;
 using namespace ov::pass;
+
+namespace {
+
+bool is_const_axes_zero(const ov::Output<ov::Node>& axes) {
+    auto c = ov::as_type_ptr<v0::Constant>(axes.get_node_shared_ptr());
+    return c && ov::shape_size(c->get_shape()) == 1 && c->cast_vector<int64_t>().at(0) == 0;
+}
+
+// Matches a batch-1 rank-4 SDPA: q/k/v = Unsqueeze(rank-3, 0), explicit scale equal to the default
+// 1/sqrt(head_dim), and the output consumed only by Squeeze(0). The mask is input 3 and must be `mask`.
+bool match_batch1_sdpa(const v13::ScaledDotProductAttention& sdpa,
+                       const ov::Node* mask,
+                       ov::OutputVector& qkv,
+                       ov::Node*& squeeze) {
+    if (sdpa.get_input_size() != 5 || sdpa.input_value(3).get_node() != mask) {
+        return false;
+    }
+
+    const auto& q_shape = sdpa.get_input_partial_shape(0);
+    if (q_shape.rank() != 4 || q_shape[3].is_dynamic()) {
+        return false;
+    }
+    auto scale = ov::as_type_ptr<v0::Constant>(sdpa.input_value(4).get_node_shared_ptr());
+    if (!scale || ov::shape_size(scale->get_shape()) != 1) {
+        return false;
+    }
+    const double default_scale = 1.0 / std::sqrt(static_cast<double>(q_shape[3].get_length()));
+    // A 16-bit scale constant cannot hold the default value exactly.
+    const double rel_tol = scale->get_element_type() == ov::element::f32 ||
+                                   scale->get_element_type() == ov::element::f64
+                               ? 1e-6
+                               : 5e-3;
+    if (std::abs(scale->cast_vector<double>().at(0) - default_scale) > rel_tol * default_scale) {
+        return false;
+    }
+
+    qkv.clear();
+    for (size_t i = 0; i < 3; ++i) {
+        auto unsqueeze = ov::as_type_ptr<v0::Unsqueeze>(sdpa.input_value(i).get_node_shared_ptr());
+        if (!unsqueeze || !is_const_axes_zero(unsqueeze->input_value(1)) ||
+            unsqueeze->get_input_partial_shape(0).rank() != 3) {
+            return false;
+        }
+        qkv.push_back(unsqueeze->input_value(0));
+    }
+
+    const auto targets = sdpa.get_output_target_inputs(0);
+    if (targets.size() != 1) {
+        return false;
+    }
+    squeeze = targets.begin()->get_node();
+    return ov::is_type<v0::Squeeze>(squeeze) && squeeze->get_input_size() == 2 &&
+           is_const_axes_zero(squeeze->input_value(1));
+}
+
+}  // namespace
 
 SDPAToVLSDPA::SDPAToVLSDPA() = default;
 
@@ -65,8 +124,14 @@ bool SDPAToVLSDPA::run_on_model(const std::shared_ptr<ov::Model>& model) {
             bool consumers_are_sdpa = true;
             for (auto target : attn_param->get_output_target_inputs(0)) {
                 if (auto sdpa = ov::as_type<v13::ScaledDotProductAttention>(target.get_node())) {
-                    // when sdpa only has inputs q,k,v,attention_mask and is_causal==False
-                    if (sdpa->get_input_size() > 4 || sdpa->get_causal()) {
+                    // when sdpa only has inputs q,k,v,attention_mask and is_causal==False,
+                    // or is the batch-1 rank-4 form with the default explicit scale
+                    ov::OutputVector qkv;
+                    ov::Node* squeeze = nullptr;
+                    const bool has_supported_inputs =
+                        sdpa->get_input_size() == 4 ||
+                        (sdpa->get_input_size() == 5 && match_batch1_sdpa(*sdpa, attn_param.get(), qkv, squeeze));
+                    if (sdpa->get_causal() || !has_supported_inputs) {
                         consumers_are_sdpa = false;
                         break;
                     }
@@ -94,8 +159,16 @@ bool SDPAToVLSDPA::run_on_model(const std::shared_ptr<ov::Model>& model) {
                 auto sdpa = ov::as_type<v13::ScaledDotProductAttention>(target.get_node());
                 OPENVINO_ASSERT(sdpa, "all consumers should be SDPA!");
 
-                const auto sdpa_consumers = sdpa->get_output_target_inputs(0);
-                const auto new_args = sdpa->input_values();
+                // The rank-4 form is bypassed: VLSDPA reads the rank-3 sources and replaces the Squeeze.
+                ov::OutputVector new_args = sdpa->input_values();
+                ov::Node* sdpa_out = sdpa;
+                ov::Node* squeeze = nullptr;
+                ov::OutputVector qkv;
+                if (sdpa->get_input_size() == 5 && match_batch1_sdpa(*sdpa, cu_seqlens_param.get(), qkv, squeeze)) {
+                    new_args = qkv;
+                    sdpa_out = squeeze;
+                }
+                const auto sdpa_consumers = sdpa_out->get_output_target_inputs(0);
 
                 // Try to fuse the {1,0,2} Transposes surrounding SDPA into the VLSDPA op
                 // at op-creation time. Doing it here (rather than as a later plugin-side
@@ -163,6 +236,9 @@ bool SDPAToVLSDPA::run_on_model(const std::shared_ptr<ov::Model>& model) {
 
                     for (auto& consumer : sdpa_consumers)
                         consumer.replace_source_output(vl_sdpa);
+                }
+                if (sdpa_out != sdpa) {
+                    ov::copy_runtime_info(sdpa_out->shared_from_this(), vl_sdpa);
                 }
             }
         }
